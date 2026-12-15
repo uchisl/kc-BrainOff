@@ -890,6 +890,26 @@ const samePortItem = (ship, e) => !!(ship && ship.exEquip && e && e.id === ship.
 // and lost). Returns the slot array (tokens / null).
 const SUB_STYPES = new Set([STYPE.SS, STYPE.SSV]);
 const isMidgetSub = (e) => !!e && e.type2 === ETYPE.MIDGET_SUB;
+
+function fiveSlotBB(s) {
+  return s.slotCount >= 5 && [STYPE.BB, STYPE.FBB, STYPE.BBV].includes(s.stype);
+}
+
+// Keep the baseline and screen both shared and individual allocations.
+function openingProfiles(ships, pool, profiles, traits) {
+  if (traits.isPureASWMap || !profiles.length) return profiles;
+  const hulls = ships.filter(s => [STYPE.CL, STYPE.CAV, STYPE.DD].includes(s.stype));
+  if (!hulls.length) return profiles;
+  const items = pool.filter(isMidgetSub);
+  const ids = hulls.filter(s => items.some(e => canEquipInSlot(s, e))).map(s => s.rosterId);
+  if (!ids.length) return profiles;
+  const base = profiles.find(p => !p.antiSub || p.antiSub === 'light') || profiles[0];
+  const sets = ids.map(id => [id]);
+  if (ids.length > 1 && items.length > 1) sets.unshift(ids);
+  return profiles.concat(sets.map(openingIds => ({
+    ...base, openingIds, name: base.name + '+甲标的(' + openingIds.join(',') + ')',
+  })));
+}
 const isLateSubTorp = (e) => !!e && LATE_SUB_TORP_IDS.has(e.id);
 const isSubTorp = (e) => !!e && (e.type2 === ETYPE.TORPEDO || e.type2 === ETYPE.SS_TORP);
 const isSubRadar = (e) => !!e && e.type2 === ETYPE.SUB_RADAR;
@@ -1902,6 +1922,7 @@ function aaciKitsFor(ship, opts = {}) {
 }
 
 module.exports = {
+  fiveSlotBB, openingProfiles,
   aaciKitsFor, aaciFleetValue, aaciListOf, aaciPred, AACI_BASE_FIXED, // Wave 52
   hungarianMin, optimalAssignment, stage3SlotClass, genericKindScore, reassignCandidateByKind,
   roleComponents, polishAssignment, solveAssignment, changeAccepted, equipFamily, routeLockClass, seaplaneValue, commonValue, // Wave 42

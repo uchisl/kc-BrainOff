@@ -2164,6 +2164,38 @@ function autoEquipFleet(baseShips, mapDef, warehouse, hqLevel, profile = {}) {
   // same-kind pass, OASW repair, aux loadouts; review 9). profile.noEquipReassign (tests: the plain greedy) skips it.
   // Wave 51: final per-slot arrangement (night aux / LoS / OASW / reassignment steps write fixed slots or move items across ships)
   for (const s of result) legalizeShip(s, true);
+  // Finish the five-slot hulls after the fleet's mandatory assignments.
+  for (const s of result) {
+    if (!EA.fiveSlotBB(s) || s.equips[4]) continue;
+    const cap = s.slotPlanes[4] || 0;
+    if (cap && airTarget > 0 && calcCurrentAP() < airTarget) {
+      s.equips[4] = takeBest(s, e => [ETYPE.FIGHTER, ETYPE.SEAPLANE_FIGHTER].includes(e.type2),
+        e => calcSlotAirPower(e, cap, false), 4);
+    }
+    if (!s.equips[4]) s.equips = EA.fillEmptySlots(s, s.equips, x => x,
+      (pred, score) => takeBest(s, pred, score, 4), { exItem: s.exEquip, onlySlots: new Set([4]) });
+  }
+  if (profile.openingIds && !isPureASWMap) for (const s of result) {
+    if (!profile.openingIds.includes(s.rosterId) || s.equips.some(EA.isMidgetSub)) continue;
+    const priority = e => !e ? 0 : e.type2 === ETYPE.TORPEDO ? 1 : isRadarEq(e) ? 2
+      : e.type2 === ETYPE.SEAPLANE_RECON ? 3 : Infinity;
+    const slots = s.equips.map((e, k) => k).filter(k => k >= 2 && !aaciKitItems.has(s.equips[k])
+      && Number.isFinite(priority(s.equips[k]))).sort((a,b) => priority(s.equips[a]) - priority(s.equips[b]));
+    for (const k of slots) {
+      const old = s.equips[k];
+      const item = takeBest(s, EA.isMidgetSub, e => (e.torp || 0) * 10 + (e.lv || 0), k);
+      if (!item) continue;
+      s.equips[k] = item;
+      if (needsLoS && fleetLoSNow() < losTarget + 1.2) {
+        s.equips[k] = old;
+        item._used = false;
+        roleOf.delete(item);
+        continue;
+      }
+      if (old) { old._used = false; roleOf.delete(old); }
+      break;
+    }
+  }
   if (!profile.noEquipReassign) permutePlanes(true);
   // Wave 35: exEquipAdded = the ex item is not the port's own (CLI / UI show 增设新增); keep mode leaves the field unset
   if (jointEx) {
@@ -2954,7 +2986,8 @@ function optimizeForMapImpl(mapId, port, constraints = {}) {
     return out;
   };
   for (const { arch, profs } of screenJobs) {
-    for (const prof of (tpObjT ? tpTemplateProfs(arch.ships, profs) : profs)) {
+    const variants = tpObjT ? tpTemplateProfs(arch.ships, profs) : profs;
+    for (const prof of EA.openingProfiles(arch.ships, activeWarehouse, variants, traits)) {
       if (prof.nightCarrier && !arch.ships.some(isNightCarrierHull)) continue;
       const equipped = autoEquipFleet(arch.ships, mapDef, activeWarehouse, hqLevel, { ...prof, gaugePhase, ...glOpt, assumeHqSub, ...(reqRules ? { requireEquip: reqRules } : {}), ...(routeChoicesC ? { routeChoices: routeChoicesC } : {}), ...(lbasProf || {}), ...exProfT, ...(losGoalT ? { losGoalNodes: losGoalT } : {}) });
       if (reqRules) { // Wave 28: a template that cannot carry the required gear fails (templateFailures)

@@ -1836,7 +1836,7 @@ function equipSingleShipFromPoolCore(cand, slotIdx, pool, mapDef, hqLevel, featu
   const finishSlots = () => {
     legalizeCandSlot(sl, pool, { used });
     const FILL = [STYPE.DD, STYPE.DE, STYPE.CL, STYPE.CT, STYPE.CLT, STYPE.CA];
-    const fillIt = FILL.includes(s.stype) && (hasSlotRestrictions(s) || ((s.stype === STYPE.DD || s.stype === STYPE.DE) && count >= 4));
+    const fillIt = EA.fiveSlotBB(s) || (FILL.includes(s.stype) && (hasSlotRestrictions(s) || ((s.stype === STYPE.DD || s.stype === STYPE.DE) && count >= 4)));
     if (!fillIt || !sl.equipIds.some((p) => p == null)) return;
     const out = EA.fillEmptySlots(s, sl.equipIds, (p) => pool[p], (pred, sc) => { const p = takeBest(pred, sc); return p >= 0 ? p : null; },
       { antiSub: !!(features.isPureASWMap || features.bossHasSubs), antiInstall: !!features.bossHasInstallation, exItem: sl.exEquipPoolId != null ? pool[sl.exEquipPoolId] : null });
@@ -3933,8 +3933,9 @@ function optimizeGlobalForMapImpl(mapId, port, constraints = {}) {
       const def = (sh.maxHp || 30) + (sh.baseArmor || 20);
       if (def < minDef) { minDef = def; fragileIdx = si; }
     }
-    for (let pi = 0; pi < profList.length; pi++) {
-      const prof = profList[pi];
+    const variants = EA.openingProfiles(sk.ships, pool, profList, features);
+    for (let pi = 0; pi < variants.length; pi++) {
+      const prof = variants[pi];
       if (dropProfRe && dropProfRe.test(prof.name)) continue;
       const baseCand = buildCandidateFromAutoEquip(sk.ships, mapDef, pool, hqLevel, lbx(prof), `${sk.label} | ${prof.name}`, equipRules);
       pushMacro(baseCand);
@@ -5910,6 +5911,25 @@ function optimizeGlobalForMapImpl(mapId, port, constraints = {}) {
     if (finalPool.length >= S4_POOL_CAP) break;
     const sig = candidateSignature(item.cand, pool, runRc);
     if (!seenFinalSig.has(sig)) { seenFinalSig.add(sig); finalPool.push(item.cand); }
+  }
+  // Current loadouts and local moves can bypass autoEquipFleet. Complete them before
+  // final simulation, leaving the current-fleet comparison untouched.
+  for (let i = 0; i < finalPool.length; i++) {
+    const empty = sl => EA.fiveSlotBB(sl.ship) && sl.equipIds[4] == null;
+    if (!finalPool[i].slots.some(empty)) continue;
+    const c = cloneCandidate(finalPool[i]);
+    const used = getUsedPoolIds(c);
+    for (const sl of c.slots.filter(empty)) {
+      const pick = (pred, score) => {
+        const pid = findBestUnused(pool, used, sl.ship, pred, score, 4);
+        if (pid < 0) return null;
+        used.add(pid);
+        return pid;
+      };
+      sl.equipIds = EA.fillEmptySlots(sl.ship, sl.equipIds, p => pool[p], pick,
+        { exItem: pool[sl.exEquipPoolId], onlySlots: new Set([4]) });
+    }
+    if (!candHasDuplicatePoolIds(c) && (!rulesGate || rulesGate(c))) finalPool[i] = c;
   }
   // Wave 26 defense in depth: every Stage 4 candidate (race extras, 2B fillers, template baseline, ...) must satisfy the task
   // constraints, and under --lock-order keep the input order. geminireview2 §48: and hold every must-include ship (expected 0 drops)
