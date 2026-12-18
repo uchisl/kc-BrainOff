@@ -1850,6 +1850,9 @@ function main() {
       if (gRes.stats && gRes.stats.templateBaselineCut) console.log(`⚠️ ${templateBaselineCutText(gRes.stats.templateBaselineCut)}`); // Wave 36
       console.log(`搜索统计: 合法骨架 ${gRes.stats.rawSkeletons}${gRes.skeletonSpace ? `/${gRes.skeletonSpace.ways.toLocaleString()}` : ''}${gRes.stats.truncatedSkeletons ? '(已截断，分层抽样)' : ''} → 通过路由 ${gRes.stats.viableSkeletons} → 评估配置 ${gRes.stats.evaluatedConfigs} (总模拟 ${gRes.stats.totalSimSorties.toLocaleString()} 场)`);
       printPhaseAStats(gRes.stats, gRes.stats.rawSkeletons);
+      const review = gRes.stats.surfaceReview;
+      if (review) console.log('水面复验 航速候选 ' + (review.speeds.join(' / ') || '无') +
+        '，低消耗编成 ' + review.economy + ' 组，配装 ' + review.gear + ' 组');
       const printGlobalShips = (item) => {
         for (const s of item.ships) {
           const exTag = s.exEquip ? (s.exEquipAdded ? ` + [增设新增: ${s.exEquip}]` : ` + [增设: ${s.exEquip}]`) : '';

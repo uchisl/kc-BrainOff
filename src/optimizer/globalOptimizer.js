@@ -52,6 +52,7 @@ const CM = require('../engine/costModel');
 const OBJ = require('./objectives');
 // Wave 28 (Phase C): --ban-equip / --require-equip (no rules -> every path below is skipped)
 const ER = require('./equipRules');
+const surface = require('./surfaceLoadouts');
 // Phase L (design_lbas §5): land-based air squadrons; every use is gated on a resolved LBAS run (constraints.lbas) / cand.lbas
 const LP = require('./lbasPlanner');
 // Wave 104 (geminireview3 §87 M2): support expedition fleets; every use is gated on a resolved support run (constraints.support)
@@ -755,7 +756,9 @@ function injectRoutingRadar(cand, pool, targetShips) {
       } else if (sl.equipIds.length < sl.ship.slotCount) {
         sl.equipIds.push(bestPid);
       } else if (sl.equipIds.length >= 1) {
-        const li = EA.sideSlotIdx(sl.ship, sl.equipIds.length); // (Wave 42 review: BBV / CAV keep the seaplane in slot 4)
+        const order = EA.trailingSlotOrder(sl.ship, sl.equipIds.length);
+        const li = order.find(k => !surface.protectedGear(pool[sl.equipIds[k]]) && canEquipInSlot(sl.ship, pool[bestPid], k));
+        if (li == null) continue;
         if (sl.equipIds[li] != null) used.delete(sl.equipIds[li]);
         sl.equipIds[li] = bestPid;
       } else continue;
@@ -1492,9 +1495,10 @@ const exSpeedView = (ship, exJoint) => (exJoint && EA.exSlotOpened(ship) && ship
 
 // Upgrade every ship below targetSpeed (10 = 高速 / 15 = 高速+ / 20 = 最速, Wave 62) via planSpeedUpgradeForShip; all-or-nothing
 // (restores cand on failure). The plan's ex item (plan.exTurbPid) is a turbine or, where api_start2 allows it, a boiler.
-function tryUpgradeFleetToSpeed(cand, pool, targetSpeed = 15, exJoint = false) {
+function tryUpgradeFleetToSpeed(cand, pool, targetSpeed = 15, exJoint = false, minRadars = null) {
   const backup = cloneCandidate(cand);
   const used = getUsedPoolIds(cand);
+  const radars = minRadars ?? cand.slots.filter(sl => slotIsRadarShip(sl, pool)).length;
   // Allocate harder/slower ships first so scarce New Boilers go where required
   const order = cand.slots.map((_, idx) => idx).sort((a, b) => (cand.slots[a].ship.baseSpeed || 10) - (cand.slots[b].ship.baseSpeed || 10));
   for (const si of order) {
@@ -1503,6 +1507,10 @@ function tryUpgradeFleetToSpeed(cand, pool, targetSpeed = 15, exJoint = false) {
     const ex = candExItem(sl, pool, exJoint);
     if (calcEffectiveSpeed(sl.ship, ex ? [...curEquips, ex] : curEquips) >= targetSpeed) continue;
 
+    // Reuse this ship's speed kit when moving between tiers. Never lend its
+    // equipment to a different hull until the replacement has been installed.
+    for (const pid of sl.equipIds) if (surface.speedGear(pool[pid])) used.delete(pid);
+    if (exJoint && surface.speedGear(pool[sl.exEquipPoolId])) used.delete(sl.exEquipPoolId);
     const plan = planSpeedUpgradeForShip(exSpeedView(sl.ship, exJoint), targetSpeed, pool, used, canEquipMaster, canEquipExSlotMaster, {
       allowFreeExSlot: true,
       exEquipPoolId: exJoint && EA.exSlotOpened(sl.ship) ? null : sl.exEquipPoolId,
@@ -1523,6 +1531,18 @@ function tryUpgradeFleetToSpeed(cand, pool, targetSpeed = 15, exJoint = false) {
     if (isCarrier(sl.ship)) {
       replaceOrder.sort((a, b) => (sl.ship.slotPlanes[a] || 0) - (sl.ship.slotPlanes[b] || 0));
     }
+    const spareRadar = minRadars != null && cand.slots.filter(x => slotIsRadarShip(x, pool)).length > radars;
+    const priority = k => spareRadar && isRadar(curEquips[k]) && sl.ship.slotCount <= 3
+      ? 1 : surface.keepPriority(curEquips[k]);
+    replaceOrder.sort((a, b) => priority(a) - priority(b));
+    // Pool ids may move between slots. Clear the old locations before writing.
+    const moving = new Set([...itemsForMain, plan.exTurbPid].filter(p => p != null));
+    sl.equipIds = sl.equipIds.map(p => moving.has(p) ? null : p);
+    if (plan.exTurbPid == null && moving.has(sl.exEquipPoolId)) {
+      sl.exEquipPoolId = null;
+      sl.exEquipAdded = false;
+    }
+    replaceOrder.sort((a, b) => Number(sl.equipIds[a] != null) - Number(sl.equipIds[b] != null));
     for (let m = 0; m < itemsForMain.length; m++) {
       const idx = replaceOrder[m];
       while (sl.equipIds.length <= idx) sl.equipIds.push(null);
@@ -1530,13 +1550,19 @@ function tryUpgradeFleetToSpeed(cand, pool, targetSpeed = 15, exJoint = false) {
       sl.equipIds[idx] = itemsForMain[m];
       used.add(itemsForMain[m]);
     }
-    legalizeCandSlot(sl, pool, { used, protect: new Set(itemsForMain) }); // (Wave 51: speed gear into slots the table allows)
+    for (const pid of [...sl.equipIds, sl.exEquipPoolId]) if (pid != null) used.add(pid);
+    legalizeCandSlot(sl, pool, { used, protect: new Set(itemsForMain) });
     const newEq = sl.equipIds.map((id) => (id != null ? pool[id] : null));
     const newEx = candExItem(sl, pool, exJoint);
-    if (calcEffectiveSpeed(sl.ship, newEx ? [...newEq, newEx] : newEq) < targetSpeed) {
+    if (calcEffectiveSpeed(sl.ship, newEx ? [...newEq, newEx] : newEq) < targetSpeed ||
+        curEquips.some(e => surface.protectedGear(e) && !newEq.includes(e))) {
       Object.assign(cand, backup);
       return false;
     }
+  }
+  if (cand.slots.filter(sl => slotIsRadarShip(sl, pool)).length < radars || candHasDuplicatePoolIds(cand)) {
+    Object.assign(cand, backup);
+    return false;
   }
   return true;
 }
@@ -8923,6 +8949,41 @@ function optimizeGlobalForMapImpl(mapId, port, constraints = {}) {
   // Pass A (rankingSeed): rank up to S4_POOL_CAP (12) finalPool candidates on shared CRN finalSeed (up to 1800 trials), drop low-reach fillers, then select top 6 for Pass B!
   // Pass B (reportSeed): re-evaluate ranked TOP 6 + templateBaseline on a brand-new independent seed & report unbiased rates/CIs/vsBaseline!
   let s4Cands = finalPool.slice(0, S4_POOL_CAP);
+  // Reserve independent starts: a poor slow route must not eliminate the fast+
+  // roster before speed equipment is even tried. Rank with the usual Pass A
+  // seed, and count the extra trials in the same wall-clock calculation.
+  const surfaceOn = constraints.surfaceLoadouts !== false && ['bossS', 'bossA'].includes(objective)
+    && !isASWBossMap && !features.bossHasInstallation && !lbasRun && !supportRun && !constraints._unionBranch;
+  const surfaceStats = { speeds: [], economy: 0, gear: 0 };
+  const allowedRoster = ships => touchFleetOk(ships) && (!flagPred || flagPred(ships[0]))
+    && (!flagshipTypes.length || flagshipTypes.includes(ships[0].stype));
+  const surfaceStart = (ships, label, radar = 0) => buildCandidateFromAutoEquip(ships, mapDef, pool, hqLevel,
+    { gaugePhase, ...glOpt, assumeHqSub, ddNoTCI: true, minRadarShips: radar, keepExSlot: !features.exJoint }, label, equipRules);
+  if (surfaceOn && s4Cands.length && features.checksFastPlus) {
+    const ships = s4Cands[0].slots.map(sl => sl.ship);
+    const variants = [];
+    const sigOf = c => candidateSignature(c, pool, runRc);
+    const seen = new Set(s4Cands.map(sigOf));
+    const rosters = surface.rosters(ships, usable, mapId, isFixedRoster, pool).speed;
+    for (const roster of rosters) {
+      if (!allowedRoster(roster)) continue;
+      const base = surfaceStart(roster, '航速复验', mapId === '3-2' ? 1 : 0);
+      for (const tier of [15, 10, 20]) {
+        if (tier === 20 && !features.checksFastest) continue;
+        const cand = cloneCandidate(base);
+        const radar = mapId === '3-2' ? (tier === 20 ? 4 : 1) : null;
+        if (!tryUpgradeFleetToSpeed(cand, pool, tier, features.exJoint, radar) || !candValid(cand)) continue;
+        const key = sigOf(cand);
+        if (seen.has(key)) continue;
+        seen.add(key);
+        const label = { 10: '高速', 15: '高速＋', 20: '最速' }[tier];
+        cand.moves.push('独立复验' + label);
+        surfaceStats.speeds.push(label);
+        variants.push(cand);
+      }
+    }
+    s4Cands.splice(1, 0, ...variants);
+  }
   let effFinalTrials = finalTrials;
   let effRankTrials = Math.min(finalTrials, 1800);
   const baseExtra = (templateBaselineCand ? 1 : 0) + (currentCand ? 1 : 0); // Wave 26: + current loadout (fixed roster)
@@ -9109,6 +9170,32 @@ function optimizeGlobalForMapImpl(mapId, port, constraints = {}) {
           rankedAll.unshift(alt);
           stage4Polish.base.leads = true;
         }
+      }
+    }
+  }
+  if (surfaceOn && rankedAll.length && !zeroSRank && effRankTrials >= 500) {
+    const lead = rankedAll[0];
+    const easy = lead.rkEval.rates.bossS >= 98;
+    const room = () => nowMs() + passBNeedMs() + effRankTrials * estMsPerSortie() * 1.5 < hardDeadlineMs;
+    const compare = (cand, type) => {
+      if (!room() || !candValid(cand)) return;
+      const rkEval = evaluate(cand, effRankTrials, finalSeed, collectRank);
+      surfaceStats[type]++;
+      if (sGuardBlocks(lead.rkEval, rkEval, objective, constraints)) { sGuardStats.blocked++; return; }
+      const best = rankedAll[0].rkEval;
+      if (!surface.prefer(rkEval, best, objective, type === 'economy')) return;
+      rankedAll.unshift({ cand, rkEval, rankScore: objectiveScalar(rkEval, objective, constraints),
+        rankReach: rkEval.rates.bossReach, lowVal: lowValOfEval(rkEval) });
+    };
+    if (easy && !isFixedRoster && room()) {
+      const ships = lead.cand.slots.map(sl => sl.ship);
+      for (const roster of surface.rosters(ships, usable, mapId, false, pool).economy) {
+        if (room() && allowedRoster(roster)) compare(surfaceStart(roster, '低消耗替代舰复验'), 'economy');
+      }
+    }
+    if (room()) {
+      for (const cand of surface.alternatives(rankedAll[0].cand, pool, cloneCandidate, getUsedPoolIds, easy)) {
+        compare(cand, 'gear');
       }
     }
   }
@@ -10772,6 +10859,7 @@ function optimizeGlobalForMapImpl(mapId, port, constraints = {}) {
       ...(tuS1.parents ? { stage1TouchUnits: { parents: tuS1.parents, rosters: tuS1.rosters, tried: tuS1.tried, screened: tuS1.screened, confirmed: tuS1.confirmed.length, elites: touchUnitElites, sorties: tuS1.sorties, ...(tuS1.stopped ? { stopped: tuS1.stopped } : {}) } } : {}), // (§92 A2)
       widenedByStatTies: widenStats,
       stage4PoolSize: s4Cands.length,
+      ...(surfaceOn ? { surfaceReview: surfaceStats } : {}),
       ...(stage4Polish ? { stage4Polish } : {}), // (Wave 70)
       ...(zeroSRank ? { zeroSRank: true } : {}), // (Wave 79: Stage 4 ranked by boss A, no plan reaching ZERO_S_RANK_PCT boss S)
       ...(Object.keys(raceCutStats).length ? { stageRaceCut: raceCutStats } : {}), // (Wave 84: contenders re-run on a larger sample before the Stage 1 / 2A / 2B cuts)
