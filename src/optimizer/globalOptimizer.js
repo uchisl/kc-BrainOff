@@ -53,6 +53,7 @@ const OBJ = require('./objectives');
 // Wave 28 (Phase C): --ban-equip / --require-equip (no rules -> every path below is skipped)
 const ER = require('./equipRules');
 const surface = require('./surfaceLoadouts');
+const subsPolicy = require('./submarinePolicy');
 // Phase L (design_lbas §5): land-based air squadrons; every use is gated on a resolved LBAS run (constraints.lbas) / cand.lbas
 const LP = require('./lbasPlanner');
 // Wave 104 (geminireview3 §87 M2): support expedition fleets; every use is gated on a resolved support run (constraints.support)
@@ -3527,6 +3528,7 @@ function classifyPairedImprovement(evalBase, evalChall, objective, constraints, 
     const cmpS = pairedCompare(evalBase.trialMetrics.bossS, evalChall.trialMetrics.bossS, true);
     if (cmpS.meanDiff > 0 && (cmpS.z >= zThreshold || cmpS.mcnemarZ >= zThreshold)) return 'bossSTieBreak';
   }
+  if (subsPolicy.subTrials.has(evalBase) || subsPolicy.subTrials.has(evalChall)) return null;
   // Tie-breaker: practically identical win rate (|z| < 0.25, non-regressing) with significantly lower composite cost
   if (Math.abs(cmp.z) < 0.25 && cmp.meanDiff >= 0) {
     // (Wave 79 §57: with the metric at 0% on both, not by reaching the boss less)
@@ -4354,20 +4356,24 @@ function optimizeGlobalForMapImpl(mapId, port, constraints = {}) {
   const tpLeft = tpLeftOfConstraints(mapDef, constraints);
   const tpOpt = tpLeft != null ? { tpLeft } : {};
   const tpKeySfx = tpLeft != null ? `|tp:${tpLeft}` : '';
-  const objective = constraints.objective || 'bossS'; // bossS | bossA | bossFlagKill | costPerS | nodeS | kills | costPerNodeS | costPerKill | tp
+  const fixedR = FC.resolveFixedRoster(port, constraints);
+  const compiled = FC.compileTaskConstraints(constraints, port);
+  const subOnly = subsPolicy.requiresSubs(fixedR?.ships || constraints.fixedShips, compiled, port);
+  if (subOnly) constraints = subsPolicy.combatOptions(constraints);
+  let objective = constraints.objective || 'bossS';
   const tpObj = OBJ.isTpObjective(objective); // Wave 61: transport gauge objective (fewest expected sorties to clear the TP left)
   // Wave 28 (Phase C): count objectives carry engine metric targets (undefined for every other objective)
   const metricTargets = OBJ.metricTargetsFor(mapDef, constraints);
-  const isCount = OBJ.isCountObjective(objective); // nodeS / kills (pure counts)
+  let isCount = OBJ.isCountObjective(objective); // nodeS / kills (pure counts)
   // Wave 31 (C2b): isCountT = the objective's metric is a target count (nodeS / kills / costPerNodeS / costPerKill: target
   // routing, sub profiles, z-only tests); rs = ratio spec of costPerS / costPerNodeS / costPerKill (null otherwise)
   const isCountT = OBJ.isCountTarget(objective);
-  const rs = OBJ.ratioSpecOf(objective, constraints);
+  let rs = OBJ.ratioSpecOf(objective, constraints);
   const tieStrict = constraints.tieKeepStrict !== false; // (Wave 111c: tieKeepsPrimary)
-  const isCostCount = !!(rs && rs.count);
+  let isCostCount = !!(rs && rs.count);
   // Wave 61b: count-like report fields (kind costCount / count, per-sortie deltas): the target-count objectives and every cost-count
   // ratio, which adds the transport clear cost (costPerTpClear: count = gauge clears per sortie); = isCountT for every other objective
-  const isCountLike = isCountT || isCostCount;
+  let isCountLike = isCountT || isCostCount;
   // Wave 54: secondary sort key of the stage lists (exact score ties): boss A, or boss S under the bossA objective (A was a no-op)
   const secRate = objective === 'bossA' ? (r) => r.rates.bossS : (r) => r.rates.bossA;
   // Wave 28 (C2a): extra en-route night-battle nodes (null = original behaviour; key suffix only when used)
@@ -4428,9 +4434,7 @@ function optimizeGlobalForMapImpl(mapId, port, constraints = {}) {
   const mustInclude = constraints.mustInclude || [];
   // Wave 26 (Phase A): fixed roster (--fix-fleet / --ships / fixedRosterIds), --exclude, task constraints, --lock-order.
   // Every new behaviour is gated: without these options fixedR / compiled / flagPred / exclHit are null and lockOrder false.
-  const fixedR = FC.resolveFixedRoster(port, constraints);
   const legacyFixed = !!(constraints.fixedShips && constraints.fixedShips.length);
-  const compiled = FC.compileTaskConstraints(constraints, port);
   const flagPred = compiled ? compiled.flagPred : null; // operator-level flagship predicate (flagshipTypes AND requireFlagShip)
   const exclHit = FC.excludeMatcher(constraints, port);
   const lockOrder = !!(fixedR && fixedR.lockOrder);
@@ -4906,6 +4910,7 @@ function optimizeGlobalForMapImpl(mapId, port, constraints = {}) {
     totalSimWallMs += Math.max(0, nowMs() - te0);
     telSorties += trials;
     consume(key, trials);
+    subsPolicy.markTrials(res, shipDefs);
     evalCache.set(key, res);
     if (evalKeyLog && evalKeyLog.length < 200) evalKeyLog.push([key, res.avgCost.compositeCost]);
     return res;
@@ -4944,6 +4949,7 @@ function optimizeGlobalForMapImpl(mapId, port, constraints = {}) {
     parStats.jobs += jobs.length;
     parStats.batchWallMs += dt;
     for (let i = 0; i < out.length; i++) {
+      subsPolicy.markTrials(out[i], jobs[i].ships);
       evalCache.set(keys[i][0], out[i]);
       parStats.jobSorties += keys[i][1];
       telSorties += keys[i][1];
@@ -9018,11 +9024,39 @@ function optimizeGlobalForMapImpl(mapId, port, constraints = {}) {
     if (isCostCount) return costCountLowVal(ev, rs);
     return isCountT ? 100 * OBJ.countMean(ev, objective) : ev.rates.bossReach;
   };
-  const rankedAll = s4Cands.map((cand) => {
+  let rankedAll = s4Cands.map((cand) => {
     const rkEval = evaluate(cand, effRankTrials, finalSeed, collectRank);
     // lowVal (TOP filler filter): target exposure 100 x count mean for target-count objectives (= the nodeS / kills scalar), else boss reach
     return { cand, rkEval, rankScore: objectiveScalar(rkEval, objective, constraints), rankReach: rkEval.rates.bossReach, lowVal: lowValOfEval(rkEval) };
   });
+  // An unrestricted cost search can discover an all-sub fleet. Once that
+  // composition leads, compare its hulls and equipment on combat alone.
+  const subSize = rs && subsPolicy.leadingSubSize(rankedAll);
+  if (subSize && !constraints._unionBranch) {
+    const rules = constraints.requireStype;
+    constraints = subsPolicy.combatOptions(constraints);
+    if (hardDeadlineMs - nowMs() > Math.max(3000, nowMs() - tStart)) {
+      const rerun = optimizeGlobalForMapImpl(mapId, portIn, {
+        ...constraints,
+        maxShips: subSize,
+        requireStype: [...(Array.isArray(rules) ? rules : rules ? [rules] : []), `SS/SSV=${subSize}`],
+        deadlineMs: Number.isFinite(hardDeadlineMs) ? hardDeadlineMs : undefined,
+      });
+      rerun.elapsedMs = nowMs() - tStart;
+      return rerun;
+    }
+    // Tight deadline: reuse the independent ranking sample. Never rank
+    // by the reporting sample or mix cost ratios with combat scores.
+    objective = constraints.objective;
+    rs = null;
+    isCostCount = false;
+    isCountLike = isCount = OBJ.isCountObjective(objective);
+    rankedAll = rankedAll.filter(x => subsPolicy.allSubs(x.cand.slots.map(sl => sl.ship)));
+    for (const x of rankedAll) {
+      x.rankScore = objectiveScalar(x.rkEval, objective, constraints);
+      x.lowVal = lowValOfEval(x.rkEval);
+    }
+  }
   // Wave 79 (geminireview2 §57 follow-up): bossS with no plan reaching ZERO_S_RANK_PCT boss S on the ranking sample (a map the
   // port cannot win) -> rank by boss A, then reach, as Stage 3 climbs via boss A at 0% S; the S point estimate of 0~2 wins in 1800
   // trials picked #1 by noise (fixture 5-3: A -4.6pp, reach -6.4pp after an unrelated change of the elites)
@@ -10675,7 +10709,8 @@ function optimizeGlobalForMapImpl(mapId, port, constraints = {}) {
     };
   };
   let paretoAlt;
-  if (paretoOn) {
+  const subLead = subsPolicy.allSubs(top[0]?._cand?.slots.map(sl => sl.ship));
+  if (paretoOn && !subLead) {
     if (objective === 'costPerS') {
       paretoAlt = { skipped: 'costPerS 目标本身就是最省方案，--pareto 不适用' };
     } else if (isCostCount) {
@@ -10812,7 +10847,7 @@ function optimizeGlobalForMapImpl(mapId, port, constraints = {}) {
   const costTieTop = (top.length >= 2 && top[0].unionPromoted && top[1]._seed !== top[0]._seed)
     ? (() => { const ev = evaluate(top[0]._cand, effFinalTrials, top[1]._seed, true); return [{ ...top[0], result: { ...top[0].result, avgCost: ev.avgCost }, _deep: ev }, ...top.slice(1)]; })()
     : top;
-  const costTieHint = (top.length >= 2 && !isCostCount && objective !== 'costPerS' && !tpObj) ? costTieHintOf(costTieTop, vsKey, paretoOn) : null;
+  const costTieHint = (!subLead && top.length >= 2 && !isCostCount && objective !== 'costPerS' && !tpObj) ? costTieHintOf(costTieTop, vsKey, paretoOn) : null;
   // Benchmark only: constraints._exportCands -> result._export = the shown TOP and the Pass A pool (rank order) as plain JSON
   const exportOut = constraints._exportCands
     ? { poolSig: poolSigOf(pool), top: top.map((x) => serializeCandidate(x._cand)), ranked: rankedAll.map((x) => ({ cand: serializeCandidate(x.cand), rankScore: x.rankScore })), ...(wideStats ? { wide: wideStats } : {}) }
@@ -10822,6 +10857,7 @@ function optimizeGlobalForMapImpl(mapId, port, constraints = {}) {
   return {
     ...(exportOut ? { _export: exportOut } : {}),
     mode: 'global',
+    ...(subLead ? { submarineCombatOnly: !rs } : {}),
     mapId,
     seed,
     objective,
