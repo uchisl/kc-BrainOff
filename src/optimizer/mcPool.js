@@ -5,6 +5,8 @@
 //   (src/optimizer/routeCensus.js censusChunk; spec.mapId names the map: mapDef objects carry route functions and cannot be
 //   structured-cloned, so workers look maps up by id).
 // - Wave 71b: { type: 'bench', iters, seed } = the optimizer's speed-calibration kernel (speedScale.benchKernel)
+// - equip: independent auto-equip profiles for the same inventory. Only the
+//   selected pool indices come back, in input order.
 // - runBatch(jobs) blocks the caller (Atomics.wait on a SharedArrayBuffer doorbell + receiveMessageOnPort), so the
 //   synchronous optimizers need no async refactor; results come back in job order and are bit-identical to in-thread runs.
 // - setContext() still sends one 'ctx' message per worker (the workers ignore its payload; tests use it as a round trip).
@@ -111,6 +113,21 @@ class McPool {
   // Run jobs; returns the job results in job order. Throws (and marks the pool broken) on any failure.
   runBatch(jobs) {
     return this._run(jobs);
+  }
+
+  // Each optimizer invocation owns an immutable inventory with stable indices.
+  // _run sends the first size jobs to distinct workers, so broadcast once.
+  equipBatch(mapId, hqLevel, inventory, requests) {
+    if (this.inventory !== inventory) {
+      this._run(this.workers.map(() => ({ type: 'equipInventory', inventory })));
+      this.inventory = inventory;
+    }
+    // Small chunks let idle workers pick up the slower carrier profiles.
+    const jobs = [];
+    for (let i = 0; i < requests.length; i += 2) {
+      jobs.push({ type: 'equip', mapId, hqLevel, requests: requests.slice(i, i + 2) });
+    }
+    return this._run(jobs).flat();
   }
 
   close() {

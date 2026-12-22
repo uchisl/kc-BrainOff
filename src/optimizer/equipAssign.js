@@ -747,6 +747,33 @@ function stage3MergeClass(e) {
   if (e.type2 === ETYPE.SONAR || e.type2 === ETYPE.LARGE_SONAR) return 'sonar:';
   return cls;
 }
+// Only a search's private pool has stable contents. Library callers may
+// mutate their arrays, so they keep the ordinary scan. Never cache used IDs.
+const searchPools = new WeakMap();
+function indexSearchPool(pool) {
+  const byClass = new Map();
+  pool.forEach((item, pid) => {
+    const cls = stage3MergeClass(item);
+    if (!cls) return;
+    if (!byClass.has(cls)) byClass.set(cls, []);
+    byClass.get(cls).push(pid);
+  });
+  searchPools.set(pool, { byClass, main: new Map(), expansion: new Map() });
+}
+function legalPoolIds(pool, ship, expansion = false) {
+  const index = searchPools.get(pool);
+  if (!index || !ship) return null;
+  const cache = expansion ? index.expansion : index.main;
+  const hit = cache.get(ship.masterId);
+  if (hit && hit.stype === ship.stype && hit.ctype === ship.ctype) return hit.ids;
+  const ids = [];
+  for (let i = 0; i < pool.length; i++) {
+    if (expansion ? canEquipExSlotMaster(ship, pool[i]) : canEquipInSlot(ship, pool[i])) ids.push(i);
+  }
+  cache.set(ship.masterId, { stype: ship.stype, ctype: ship.ctype, ids });
+  return ids;
+}
+
 // opts.kinds: Set of classes (stage3MergeClass, or the plain stage3SlotClass of an item -- mapped to its merge class);
 // opts.ctx: seaplane value context ({ air, subs }, mapSeaCtx).
 function reassignCandidateByKind(cand, pool, usedIds, opts = {}) {
@@ -774,12 +801,20 @@ function reassignCandidateByKind(cand, pool, usedIds, opts = {}) {
   });
   if (!groups.size) return 0;
   const free = new Map();
-  for (let pid = 0; pid < pool.length; pid++) {
-    if (usedIds.has(pid) || reserved.has(pid)) continue;
-    const cls = stage3MergeClass(pool[pid]);
-    if (!cls || !groups.has(cls)) continue;
-    if (!free.has(cls)) free.set(cls, []);
-    free.get(cls).push(pid);
+  const indexed = searchPools.get(pool);
+  if (indexed) {
+    for (const cls of groups.keys()) {
+      const ids = indexed.byClass.get(cls) || [];
+      free.set(cls, ids.filter(pid => !usedIds.has(pid) && !reserved.has(pid)));
+    }
+  } else {
+    for (let pid = 0; pid < pool.length; pid++) {
+      if (usedIds.has(pid) || reserved.has(pid)) continue;
+      const cls = stage3MergeClass(pool[pid]);
+      if (!cls || !groups.has(cls)) continue;
+      if (!free.has(cls)) free.set(cls, []);
+      free.get(cls).push(pid);
+    }
   }
   let changedSlots = 0;
   for (const cls of [...groups.keys()].sort()) {
@@ -2188,6 +2223,7 @@ function fleetAirFill(ships, free, base, lines, itemOf = (x) => x, opts = {}) {
 }
 
 module.exports = {
+  indexSearchPool, legalPoolIds,
   lookoutDuplicate, // geminireview3 §96-1
   aaciKitsFor, aaciFleetValue, aaciListOf, aaciPred, AACI_BASE_FIXED, // Wave 52
   hungarianMin, optimalAssignment, stage3SlotClass, genericKindScore, reassignCandidateByKind,

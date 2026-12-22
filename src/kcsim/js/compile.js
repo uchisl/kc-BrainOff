@@ -1411,6 +1411,19 @@ function probeNightZuiun(E, probe) {
 //      与内核的选舰规则（k_special_roll 的后半）逐个比较；各攻击舰的一发让引擎的 doSubFleetAttackShot 真的打一次，核对攻击力与命中率。
 // 结果按舰队的静态特征缓存（同一支舰队在一个进程里只探测一次）。
 const specialCache = new Map();
+// Re-probe every loadout's full-health plans, rates, thresholds, ammo and
+// multipliers. Only reuse the exhaustive full-ammo damage table. In the
+// current touch rules damage can disable a plan, never add a new pairing.
+// A nonparticipant of the same stype only contributes to the live surface
+// count. Its five HP states have already been verified before this lookup.
+const checkedDamageTables = new WeakMap();
+function damageTableKey(fleet, plans) {
+  const involved = new Set(plans.flatMap(p => [...p.part, ...p.atk]));
+  return JSON.stringify([
+    fleet.map((s, i) => involved.has(i) ? [s.masterId, s.stype, s.maxHp, s.isEnemy] : [s.stype, s.isEnemy]),
+    plans.map(p => [p.kind, p.forms, p.phase, p.thr, p.part, p.atk, p.rate, p.need]),
+  ]);
+}
 function compileSpecial(E, fleet, infos, opts, FP, base) {
   const { combat: C, constants: CT, special: SA, maps } = E; const I = C.__kc;
   const supRaw = opts.subFleetSupplies;
@@ -1453,7 +1466,13 @@ function probeSpecial(E, fleet, withSub) {
   // 损伤 0~4 各取一个 HP（无伤 / 小破 / 中破 / 大破 / 击沉）
   const HPS = fleet.map((x) => [x.maxHp, Math.floor(x.maxHp * 0.75), Math.floor(x.maxHp / 2), Math.floor(x.maxHp / 4), 0]);
   const hpOk = fleet.every((x, i) => HPS[i].every((hp, d) => C.dmgState({ ...x, hp }) === d));
-  const mk = (dv, ammo) => fleet.map((x, i) => ({ ...x, hp: HPS[i][dv ? dv[i] : 0], ammoPct: ammo ? ammo[i] : 100 }));
+  // The touch probes mutate ctx.state only. Reuse each ship's five HP
+  // variants for the full-ammo probes instead of copying all ship fields.
+  const variants = fleet.map((x, i) => HPS[i].map(hp => ({ ...x, hp, ammoPct: 100 })));
+  const mk = (dv, ammo) => variants.map((states, i) => {
+    const ship = states[dv ? dv[i] : 0];
+    return ammo ? { ...ship, ammoPct: ammo[i] } : ship;
+  });
   // 引擎在给定状态下会依次判定哪些方案：第 k 次让前 k 条都失败（随机数给一个比任何发动率都大的值）、下一条成功
   const listPlans = (F, G, phase, ns, dv, ammo, enemy) => {
     const out = [];
@@ -1526,12 +1545,20 @@ function probeSpecial(E, fleet, withSub) {
     const forms = []; for (let F = 1; F <= 6; F++) if (plans.some((p) => (p.forms >> F) & 1)) forms.push(F);
     const dv = new Array(n).fill(0);
     const total = 5 ** n;
-    for (let code = 0; code < total; code++) {
+    let checked = checkedDamageTables.get(SA);
+    if (!checked) checkedDamageTables.set(SA, checked = new Set());
+    const signature = damageTableKey(fleet, plans);
+    const verify = !checked.has(signature);
+    for (let code = 0; verify && code < total; code++) {
       let c = code; for (let i = 0; i < n; i++) { dv[i] = c % 5; c = (c - dv[i]) / 5; }
       for (const F of forms) for (const ph of ['day', 'night']) {
         const eng = listPlans(F, 1, ph, false, dv).map((x) => x.kind).join(), mine = mirror(F, ph === 'night', dv);
         if (eng !== mine) throw unsupported(`特殊攻击的发动条件与内核的写法不一致（阵型 ${F}，${ph}，各舰损伤 ${dv.join('')}：引擎 [${eng}]，内核 [${mine}]）`);
       }
+    }
+    if (verify) {
+      if (checked.size >= 4096) checked.clear();
+      checked.add(signature);
     }
     // 敌方的条件：清一色 PT 小鬼群时旗舰的 7 种不判定（金刚级照常）；没有水面舰时都不判定
     const pt = () => [C.cloneShipForSortie(maps.ENEMIES[1637], true)], subOnly = () => [probeTarget(E, CT.STYPE.SS, 10)];

@@ -27,11 +27,11 @@ const { MAPS, ENEMIES } = require('../data/maps');
 // Phase D (D0): route context / branch choices / named-ship groups / landing-craft whitelists
 const RK = require('../data/routeKit');
 const RC = require('./routeCensus'); // Wave 67: Stage 1 pure-route census (in-thread and on the worker pool)
-const { canEquipMaster, canEquipExSlotMaster, canEquipInSlot, hasSlotRestrictions, shipIdentityKey, matchesShipQuery } = require('../data/portLoader');
+const { canEquipMaster, canEquipExSlotMaster, canEquipInSlot, hasSlotRestrictions, slotAllows, shipIdentityKey, matchesShipQuery } = require('../data/portLoader');
 const { calcEquipFitScoreBonus, CL_LIGHT_TWIN_IDS, CL_OVERWEIGHT_203_IDS } = require('../data/equipBonuses');
 const {
   shipScore, shipScoreHybrid, isAntiInstallGear, antiInstallGearScore,
-  autoEquipFleet, estimateRouteAirTarget, routeMaxEnemyAirPower, AIR_LEVELS, airLevelTarget, optimizeForMap, routeLoSTarget, routeSubShares, exRouteCtx, bossInstallFlagShare, airRaidNodeForms,
+  autoEquipIds, estimateRouteAirTarget, routeMaxEnemyAirPower, AIR_LEVELS, airLevelTarget, optimizeForMap, routeLoSTarget, routeSubShares, exRouteCtx, bossInstallFlagShare, airRaidNodeForms,
   aaciRouteRelevant, // Wave 52
   aaciMultiRoute, AACI_MULTI, // Wave 59
   validateOptimizerConstraints, describePortAvailability, optimizerError, gaugeOfConstraints,
@@ -405,7 +405,9 @@ function pickExPid(ship, pool, used, ctx = {}, otherShips = [], main = null) {
   let portKey = null;
   const others = new Set();
   const otherPorts = otherShips.filter((o) => o && o !== ship && o.exEquip && o.exEquip.id);
-  for (let pid = 0; pid < pool.length; pid++) {
+  const legal = EA.legalPoolIds(pool, ship, true);
+  for (let i = 0; i < (legal || pool).length; i++) {
+    const pid = legal ? legal[i] : i;
     if (used.has(pid)) continue;
     cands.push({ item: pool[pid], key: pid });
     if (portKey == null && EA.samePortItem(ship, pool[pid])) portKey = pid;
@@ -504,14 +506,14 @@ function candidateSignature(cand, pool, normRc = null) {
 
 // Build Candidate from autoEquipFleet (preserving exact slotCount length & reserving port exEquip pool IDs!)
 // afterRepair (Wave 106): called with the candidate after the --require-equip repair (the run's fifth-slot fill)
-function buildCandidateFromAutoEquip(baseShips, mapDef, pool, hqLevel, profile = {}, label = '', rules = null, afterRepair = null) {
-  const equipped = autoEquipFleet(baseShips, mapDef, pool, hqLevel, { ...profile });
+function buildCandidateFromAutoEquip(baseShips, mapDef, pool, hqLevel, profile = {}, label = '', rules = null, afterRepair = null, picked = null) {
+  const equipped = picked || autoEquipIds(baseShips, mapDef, pool, hqLevel, profile);
   const used = new Set();
   // First claim any reserved exEquips from autoEquipFleet so main slots never clash
   const exIds = equipped.map((s) => {
-    if (s.exEquip && s.exEquip._uid != null && !used.has(s.exEquip._uid)) {
-      used.add(s.exEquip._uid);
-      return s.exEquip._uid;
+    if (s.ex != null && !used.has(s.ex)) {
+      used.add(s.ex);
+      return s.ex;
     }
     return null;
   });
@@ -520,9 +522,9 @@ function buildCandidateFromAutoEquip(baseShips, mapDef, pool, hqLevel, profile =
     const equipIds = new Array(slotCount).fill(null);
     for (let k = 0; k < Math.min(slotCount, s.equips.length); k++) {
       const e = s.equips[k];
-      if (e && e._uid != null && !used.has(e._uid)) {
-        used.add(e._uid);
-        equipIds[k] = e._uid;
+      if (e != null && !used.has(e)) {
+        used.add(e);
+        equipIds[k] = e;
       }
     }
     return {
@@ -5141,6 +5143,7 @@ function optimizeGlobalForMapImpl(mapId, port, constraints = {}) {
     ...(lbasRelease ? { includeLbasHeld: true, heldFilter: equipRules && equipRules.ban ? (e) => !ER.isBannedItem(equipRules, e) : null } : {}),
   }), supportRun, { excludeExpedition, keepRosterIds }); // (Wave 104: minus the fixed support fleets' gear; identity without them. Wave 106 §89-4: + a kept expedition copy's)
   const pool = activeWarehouse.map((e, idx) => ({ ...e, _poolId: idx }));
+  EA.indexSearchPool(pool);
   // §92 C (geminireview3 §92-6): the run's anti-installation picker (AI.pickerMode: constraints.antiInstallPicker 'engine' | 'legacy',
   // default 'auto' = the engine picker when the pool holds an anti-installation item beyond the four basic kinds -- none of the
   // benchmark ports does; pre84 'legacy') and the map's installation targets of the engine picks (features.aiTargets, engine
@@ -5590,7 +5593,10 @@ function optimizeGlobalForMapImpl(mapId, port, constraints = {}) {
   };
   // Batch-evaluate requests [{cand, trials, seed, collect}] into evalCache (Block 9 B: compiled batches on the kernel)
   const prefetch = (reqs) => { if (reqs.length) prefetchKernel(reqs); };
-  const prefetchChunk = () => KERNEL_BATCH / 2;
+  // Fill short screening batches before dispatching to the GPU. Keep the
+  // speculative search width and tight deadline checks unchanged.
+  const prefetchChunk = (trials) => trials <= 400 && (givenCapMs == null || givenCapMs === Infinity) &&
+    constraints.deadlineMs == null ? KERNEL_BATCH : KERNEL_BATCH / 2;
   // Benchmark only: constraints._evalCands = { cands, trials, seed, poolSig } evaluates exported candidates (result._export of a
   // run with constraints._exportCands) with this run's settings on one CRN seed and returns { mode: 'evalCands', results } (rates,
   // average cost, per-trial boss reach / S / A). poolSig must equal this run's pool (same port + same pool-shaping options).
@@ -7280,7 +7286,7 @@ function optimizeGlobalForMapImpl(mapId, port, constraints = {}) {
       const nNext = topOnly ? capN : Math.min(capN, n * RACE_CUT.mult);
       if (nowMs() > tStart && nowMs() + run.length * nNext * estMsPerSortie() * 1.10 > stage3DeadlineMs()) { markTruncated(`${tag}_race`); break; }
       n = nNext;
-      const pfc = prefetchChunk();
+      const pfc = prefetchChunk(n);
       for (let i = 0; pfc && i < run.length; i += pfc) prefetch(run.slice(i, i + pfc).map((x) => ({ cand: x.cand, trials: n, seed: sd, collect: true })));
       for (const x of run) {
         x.rr = evaluate(x.cand, n, sd, true);
@@ -7302,7 +7308,26 @@ function optimizeGlobalForMapImpl(mapId, port, constraints = {}) {
   // default the level Stage 1 measured best for the skeleton (sk.airLevel)
   // §92 B: fleetAir = false: the skeleton's loadout without the fleet air step of the non-carriers (sk.fleetAir: Stage 1's choice)
   // (§92 A2: extra = profile fields merged last -- TU_S1's touch formations / touch / touchGear)
-  const buildS1Sk = (sk, ships = sk.ships, airLevel = sk.airLevel || null, fleetAir = sk.fleetAir, extra = null) => {
+  const finishBuild = (r, picked) => buildCandidateFromAutoEquip(
+    r.ships, mapDef, pool, hqLevel, r.profile, r.label, equipRules, fifthAfterFn, picked);
+  // Parallelize only independent loadouts. The caller still enforces unique
+  // item indices, speed, route and quest constraints in original input order.
+  const buildGroup = (requests) => {
+    let picks;
+    if (requests.length >= 4 && mcPool?.equipBatch && constraints.parallelEquip !== false) {
+      try {
+        picks = mcPool.equipBatch(mapId, hqLevel, pool, requests.map(({ ships, profile }) => ({ ships, profile })));
+        parStats.equipJobs = (parStats.equipJobs || 0) + requests.length;
+      } catch (_) {
+        // A failed job can leave other replies queued. Recompute the whole
+        // group locally and retire this pool, as for the route census.
+        mcPool = null;
+        parStats.fallback = true;
+      }
+    }
+    return requests.map((r, i) => finishBuild(r, picks && picks[i]));
+  };
+  const planS1 = (sk, ships = sk.ships, airLevel = sk.airLevel || null, fleetAir = sk.fleetAir, extra = null) => {
     const baseProf = {
       name: '默认配装',
       ...(airLevel ? { airLevel } : {}),
@@ -7332,8 +7357,9 @@ function optimizeGlobalForMapImpl(mapId, port, constraints = {}) {
       const t = TR.tpStage1Target(tpCtx.H, T0, P);
       if (t != null) baseProf.tpTarget = t;
     }
-    return buildCandidateFromAutoEquip(ships, mapDef, pool, hqLevel, lbx(baseProf), ships === sk.ships ? sk.label : summarizeCompLabel(ships), equipRules, fifthAfterFn);
+    return { ships, profile: lbx(baseProf), label: ships === sk.ships ? sk.label : summarizeCompLabel(ships) };
   };
+  const buildS1Sk = (...args) => finishBuild(planS1(...args));
   const buildS1 = (i) => buildS1Sk(shortSimSkeletons[i], shortSimSkeletons[i].ships, null);
   // --- STAGE 0L (Phase L, design §5.4): the run's default land-based air squadrons ------------------------------------------
   // auto: <= 6 static variants (LP.buildDefaultLoadouts: fighters 0 / 1 / 2 x range extender), port / manual: the given squadrons;
@@ -7391,38 +7417,46 @@ function optimizeGlobalForMapImpl(mapId, port, constraints = {}) {
   //  their anti-sub / anti-installation loadouts, the torpedo branch is never reached)
   const ddLuckS1On = constraints.ddLuckStage1 !== false && !features.isPureASWMap && !features.bossHasSubs && !features.bossHasInstallation;
   const ddLuckS1 = { skeletons: 0, sims: 0, tci: 0, da: 0 };
-  const s1Variants = (i) => {
-    if (s1Built[i]) return s1Built[i];
-    const sk = shortSimSkeletons[i];
-    const list = [{ level: null, cand: buildS1Sk(sk, sk.ships, null, null) }];
-    // (§92 B: a skeleton with a hull able to carry a fighter outside the carriers -- fahOf, none on the benchmark ports -- is
-    // short-simmed at every air level too, and once more without the fleet air step: the loadout before)
-    const skFah = sk.ships.some(fahOf);
-    if (s1AirOn && (sk.ships.some(isCarrier) || skFah)) {
-      const seenSig = new Set([candidateSignature(list[0].cand, pool, runRc)]);
-      for (const v of [...AIR_LEVELS.map((lv) => ({ level: lv })), ...(skFah ? [{ level: null, fleetAir: false }] : [])]) {
-        const c = buildS1Sk(sk, sk.ships, v.level, v.fleetAir === false ? false : null);
-        const sg = candidateSignature(c, pool, runRc);
-        if (seenSig.has(sg)) continue;
-        seenSig.add(sg);
-        list.push({ ...v, cand: c });
+  // Deduplicate air levels before building the high-luck DD alternatives.
+  // In each pass keep the first occurrence for each skeleton, including
+  // signatures already selected in the previous pass.
+  const prepareS1 = (first, end) => {
+    const seen = new Map();
+    const queue = [];
+    const plan = (i, level, fleetAir, dd) => {
+      const sk = shortSimSkeletons[i];
+      const request = planS1(sk, sk.ships, level, fleetAir === false ? false : null, dd ? { ddNoTCI: true } : null);
+      queue.push({ ...request, i, level, fleetAir, dd });
+    };
+    const flush = () => {
+      const results = buildGroup(queue);
+      queue.forEach(({ i, level, fleetAir, dd }, k) => {
+        const cand = results[k], key = candidateSignature(cand, pool, runRc);
+        if (seen.get(i).has(key)) return;
+        seen.get(i).add(key);
+        s1Built[i].push({ level, ...(fleetAir === false ? { fleetAir } : {}), ...(dd ? { dd } : {}), cand });
+      });
+      queue.length = 0;
+    };
+    for (let i = first; i < end; i++) {
+      const { ships } = shortSimSkeletons[i];
+      seen.set(i, new Set());
+      s1Built[i] = [];
+      plan(i, null);
+      const skFah = ships.some(fahOf);
+      if (s1AirOn && (ships.some(isCarrier) || skFah)) {
+        for (const level of AIR_LEVELS) plan(i, level);
+        if (skFah) plan(i, null, false);
       }
     }
-    // Wave 117 (geminireview3 §98-1): a skeleton with a destroyer of luck >= 40 (isHighLuckDD) on a surface map is short-simmed
-    // once more per loadout above with those destroyers on two guns + radar (dd: profile.ddNoTCI) -- the default gives them
-    // their torpedo cut-in, which costs 4~17pp boss S on 3-2 / 3-5 / 3-3 / 7-3-2 and wins 7~20pp on 5-3 / 7-5-3 (review data);
-    // the pick below decides per skeleton. constraints.ddLuckStage1: false = none.
-    if (ddLuckS1On && sk.ships.some(isHighLuckDD)) {
-      const seenDD = new Set(list.map((v) => candidateSignature(v.cand, pool, runRc)));
-      for (const v of list.slice()) {
-        const c = buildS1Sk(sk, sk.ships, v.level, v.fleetAir === false ? false : null, { ddNoTCI: true });
-        const sg = candidateSignature(c, pool, runRc);
-        if (seenDD.has(sg)) continue;
-        seenDD.add(sg);
-        list.push({ ...v, dd: true, cand: c });
+    flush();
+    if (ddLuckS1On) {
+      for (let i = first; i < end; i++) {
+        if (!shortSimSkeletons[i].ships.some(isHighLuckDD)) continue;
+        for (const v of s1Built[i]) plan(i, v.level, v.fleetAir, true);
       }
+      flush();
     }
-    return (s1Built[i] = list);
   };
   let s1AirSims = 0;
   for (let i = 0; i < shortSimSkeletons.length; i++) {
@@ -7431,11 +7465,13 @@ function optimizeGlobalForMapImpl(mapId, port, constraints = {}) {
       markTruncated('stage1_sim');
       break;
     }
-    const pfc = prefetchChunk();
+    const pfc = prefetchChunk(s1Trials);
     if (pfc && i % pfc === 0) {
       const reqs = [];
-      for (let j = i; j < Math.min(shortSimSkeletons.length, i + pfc); j++) {
-        for (const v of s1Variants(j)) {
+      const end = Math.min(shortSimSkeletons.length, i + pfc);
+      prepareS1(i, end);
+      for (let j = i; j < end; j++) {
+        for (const v of s1Built[j]) {
           if (rulesGate && !rulesGate(v.cand)) continue; // Wave 28 (never with no rules)
           reqs.push({ cand: v.cand, trials: s1Trials, seed: stage1SimSeed, collect: true });
         }
@@ -7443,7 +7479,7 @@ function optimizeGlobalForMapImpl(mapId, port, constraints = {}) {
       prefetch(reqs);
     }
     const sk = shortSimSkeletons[i];
-    const vars = s1Variants(i).filter((v) => !(rulesGate && !rulesGate(v.cand)));
+    const vars = s1Built[i].filter((v) => !(rulesGate && !rulesGate(v.cand)));
     if (!vars.length) { equipRuleStats.stage1Dropped++; continue; } // Wave 28: repair could not satisfy
     let pick = null;
     let pickDD = null; // (Wave 117: the best of the high-luck destroyer twins, apart)
@@ -8032,20 +8068,14 @@ function optimizeGlobalForMapImpl(mapId, port, constraints = {}) {
       const def = (sh.maxHp || 30) + (sh.baseArmor || 20);
       if (def < minDef) { minDef = def; fragileIdx = si; }
     }
+    const macros = [];
+    const queueMacro = (ships, prof, protect = false) =>
+      macros.push({ ships, profile: lbx(prof), label: sk.label + ' | ' + prof.name, protect });
     for (let pi = 0; pi < profList.length; pi++) {
       const prof = profList[pi];
       if (dropProfRe && dropProfRe.test(prof.name)) continue;
-      const baseCand = buildCandidateFromAutoEquip(sk.ships, mapDef, pool, hqLevel, lbx(prof), `${sk.label} | ${prof.name}`, equipRules, fifthAfterFn);
-      pushMacro(baseCand);
-      // Add flagship-protected variant for the top 2-3 primary combat profiles (fast & zero extra skeleton explosion!)
-      // (Wave 26: never under --lock-order)
-      if (!lockOrder && fragileIdx > 0 && (pi < (features.bossHasInstallation ? 3 : 2) || prof.fsProtect) && !features.isPureASWMap) {
-        const prot = cloneCandidate(baseCand);
-        const [frag] = prot.slots.splice(fragileIdx, 1);
-        prot.slots.unshift(frag);
-        prot.label = `${sk.label} | ${prof.name}(旗舰保护)`;
-        pushMacro(prot);
-      }
+      const protect = !lockOrder && fragileIdx > 0 && (pi < (features.bossHasInstallation ? 3 : 2) || prof.fsProtect) && !features.isPureASWMap;
+      queueMacro(sk.ships, prof, protect);
     }
     // Ship special attacks: one reordered copy of the skeleton (best touch, smallest order change) with touch formations
     // §92-1 / §92-3 (constraints.touchPlanV2: false = before §92): the arrangements ranked by the shooter-weighted value on the
@@ -8065,16 +8095,25 @@ function optimizeGlobalForMapImpl(mapId, port, constraints = {}) {
         for (const a of picks) for (const prof of ((ps) => [...ps, ...(touchGearOn ? touchGearProfiles(ps) : [])])([...touchProfilesFor(a, profList, features.bossNode), ...touchHotspotProfilesFor(a, profList, hs)])) {
           if (!a.displacement && !prof.touchFormationChanged && !prof.touchGear) continue; // same order + same formations = a base macro
           if (dropProfRe && prof.touchNodes && dropProfRe.test(prof.name)) continue; // (§92 tests: the hotspot macros left out)
-          pushMacro(buildCandidateFromAutoEquip(a.ships, mapDef, pool, hqLevel, lbx(prof), `${sk.label} | ${prof.name}`, equipRules, fifthAfterFn));
+          queueMacro(a.ships, prof);
           // Wave 43: the same touch plan with 単横 on the mixed sub + surface nodes (the touch formation would be fought there)
           // (§92-1: a hotspot plan keeps its touch node)
           if (mixedNodeIds.length && !features.bossHasSubs && (prof.formation || 1) !== 5 && !prof.touchGear) {
             const tw = { ...prof, name: `${prof.name}+混潜点单横`, nodeForms: { ...nodeFormsAt(5), ...touchNodeFormsOf(prof) } };
-            pushMacro(buildCandidateFromAutoEquip(a.ships, mapDef, pool, hqLevel, lbx(tw), `${sk.label} | ${tw.name}`, equipRules, fifthAfterFn));
+            queueMacro(a.ships, tw);
           }
         }
       }
     }
+    buildGroup(macros).forEach((base, i) => {
+      pushMacro(base);
+      if (!macros[i].protect) return;
+      const prot = cloneCandidate(base);
+      const [frag] = prot.slots.splice(fragileIdx, 1);
+      prot.slots.unshift(frag);
+      prot.label = macros[i].label + '(旗舰保护)';
+      pushMacro(prot);
+    });
   }
 
   // Round 2A: 160 CRN trials -> up to 16 survivors diversified by BOTH domPath AND ship-type skeleton (skKey) so policy variants of 1 skeleton never crowd out distinct hulls (Audit #5 P1-6)
@@ -8085,7 +8124,7 @@ function optimizeGlobalForMapImpl(mapId, port, constraints = {}) {
       markTruncated('stage2a');
       break;
     }
-    const pfc = prefetchChunk();
+    const pfc = prefetchChunk(s2aTrials);
     if (pfc && i % pfc === 0) prefetch(macroCandidates.slice(i, i + pfc).map((c) => ({ cand: c, trials: s2aTrials, seed: stage2SeedA, collect: true })));
     const cand = macroCandidates[i];
     const res = evaluate(cand, s2aTrials, stage2SeedA, true);
@@ -8109,7 +8148,7 @@ function optimizeGlobalForMapImpl(mapId, port, constraints = {}) {
       markTruncated('stage2b');
       break;
     }
-    const pfc = prefetchChunk();
+    const pfc = prefetchChunk(s2bTrials);
     if (pfc && i % pfc === 0) {
       const reqs = survivors2a.slice(i, i + pfc).map((x) => ({ cand: x.cand, trials: s2bTrials, seed: stage2SeedB, collect: true }));
       if (templateBaselineCand && i + pfc >= survivors2a.length) reqs.push({ cand: templateBaselineCand, trials: s2bTrials, seed: stage2SeedB, collect: true });
@@ -8193,7 +8232,7 @@ function optimizeGlobalForMapImpl(mapId, port, constraints = {}) {
       faStats.elites++;
       faStats.variants += vars.length;
       if (!vars.length) continue;
-      const pfc = prefetchChunk();
+      const pfc = prefetchChunk(FLEET_ASSIGN.screenTrials);
       for (let i = 0; pfc && i < vars.length; i += pfc) prefetch(vars.slice(i, i + pfc).map((v) => ({ cand: v.cand, trials: FLEET_ASSIGN.screenTrials, seed: stage2SeedA, collect: true })));
       const scr = vars.map((v) => {
         const res = evaluate(v.cand, FLEET_ASSIGN.screenTrials, stage2SeedA, true);
@@ -8517,28 +8556,40 @@ function optimizeGlobalForMapImpl(mapId, port, constraints = {}) {
     }
     cand.slots.forEach((sl, i) => { sl.equipIds = r[i][0].slice(); sl.exEquipPoolId = r[i][1]; sl.exEquipAdded = r[i][2]; });
   };
+  // A speculative pass is provisional until every comparison has a result.
+  // Save only the prefix before the first cache miss, independently per elite.
+  // No reuse for a different search, trace, deadline replay or neighbourhood.
+  const completedPasses = new Map();
   const runElite = (eIdx, collectOpts = null) => {
+    const canResume = specCtx && !specCtx.final && !collectOpts && !trace &&
+      !constraints._clock && constraints.resumePasses !== false;
+    const prior = canResume && completedPasses.get(eIdx);
+    if (prior) {
+      specCtx.hits = prior.hits.slice();
+      parStats.reusedPasses = (parStats.reusedPasses || 0) + prior.next;
+    }
     const eliteRun = ++eliteRuns;
     let moveTag = null; // (Wave 65b tests: set by a caller of tryMove, recorded with the evaluated move)
     const opStats = {};
     for (const k of [...STAT_KINDS, 'exslot']) opStats[k] = { tried: 0, screenPassed: 0, accepted: 0 };
     if (rulesGate) opStats.equipGate = { tried: 0, screenPassed: 0, accepted: 0 };
-    let curCand = cloneCandidate(collectOpts ? collectOpts.cand : elites[eIdx].cand);
+    if (prior) for (const k of Object.keys(opStats)) Object.assign(opStats[k], prior.ops[k]);
+    let curCand = cloneCandidate(prior ? prior.cand : collectOpts ? collectOpts.cand : elites[eIdx].cand);
     // Wave 34 'reassign' move bookkeeping (gear allocation only: ship order / formations do not matter)
     const gearSig = (c) => c.slots.map((sl) => `${sl.ship.rosterId}[${sl.equipIds.join(',')}]`).sort().join('|');
     const eliteGearSig = gearSig(elites[eIdx].cand);
-    let lastReassignSig = null;
+    let lastReassignSig = prior ? prior.lastReassignSig : null;
     const localSeed = (stage3Seed + eIdx * 997) >>> 0;
     const confirmSeed = (localSeed ^ 0xabcdef01) >>> 0;
-    let curEval = collectOpts ? collectOpts.eval : evaluate(curCand, stage3Trials, localSeed, true);
+    let curEval = prior ? prior.eval : collectOpts ? collectOpts.eval : evaluate(curCand, stage3Trials, localSeed, true);
     if (!curEval) throw SPEC_ABORT;
-    let movesTried = 0;
+    let movesTried = prior ? prior.movesTried : 0;
     let opKind = null;
     let opCap = Infinity;
     let opUsed = 0;
     let carry = 0;
-    let passNo = 0;
-    const freeExFilled = new Map(); // rosterId -> poolId of zero-step exSlot fills (to build the Stage 4 sibling)
+    let passNo = prior ? prior.next - 1 : 0;
+    const freeExFilled = new Map(prior ? prior.freeExFilled : undefined); // rosterId -> poolId of zero-step exSlot fills (to build the Stage 4 sibling)
     const latch = deadlineLatch[eIdx];
     const timeUp = (kind, marginMs) => {
       const k = `${kind}:${movesTried}`;
@@ -8589,12 +8640,13 @@ function optimizeGlobalForMapImpl(mapId, port, constraints = {}) {
       opUsed = 0;
     };
 
-    const touchTriedSigs = new Set(); // special-attack moves already tried on this elite (never re-run a rejected one)
+    const touchTriedSigs = new Set(prior ? prior.touchTriedSigs : undefined); // don't repeat a rejected touch
     // Wave 56b: a move whose result was already tried against this same current candidate is not tried again (it would
     // repeat the same screen and only draw a fresh confirmation, and it used up the operator quota: a ship's later slots were
     // never reached); it costs no move. Cleared implicitly when a move is accepted (the current candidate changes).
-    const triedFromCur = new Set();
+    const triedFromCur = new Set(prior ? prior.triedFromCur : undefined);
     const seqStats = { screenExt: 0, screenExtPassed: 0, confirmExt: 0, confirmExtAccepted: 0, dupSkipped: 0 };
+    if (prior) Object.assign(seqStats, prior.seqStats);
     // Wave 64 (tests only, via _trace.seqAccepted): each move accepted at the 3600-trial look, with its paired comparisons there
     // (primary metric and boss S). Not part of stats / results.
     const seqAccepted = [];
@@ -8795,7 +8847,7 @@ function optimizeGlobalForMapImpl(mapId, port, constraints = {}) {
       curEval = nextEval;
     };
 
-    for (let pass = 0; pass < (collectOpts ? 1 : (convergeOn ? STAGE3_CONVERGE.maxPasses : 2)); pass++) {
+    for (let pass = prior ? prior.next : 0; pass < (collectOpts ? 1 : (convergeOn ? STAGE3_CONVERGE.maxPasses : 2)); pass++) {
       if (!budgetLeft()) break;
       let improvedAny = false;
       // Wave 57: converging search -> every pass gets the budget's step count, split over the operators by their quotas as the
@@ -9930,6 +9982,16 @@ function optimizeGlobalForMapImpl(mapId, port, constraints = {}) {
       }
 
       if (!improvedAny && (!convergeOn || collectOpts || movesTried === triedAtPassStart || !dedupOn)) { if (convergeOn && !stopFlag) stopFlag = 'converged'; break; }
+      if (canResume && !specCtx.misses.length && !stopFlag) {
+        // Copy mutable state. Evaluations are immutable entries in evalCache.
+        completedPasses.set(eIdx, {
+          next: pass + 1, cand: cloneCandidate(curCand), eval: curEval, movesTried, lastReassignSig,
+          hits: specCtx.hits.slice(), freeExFilled: new Map(freeExFilled),
+          touchTriedSigs: new Set(touchTriedSigs), triedFromCur: new Set(triedFromCur),
+          seqStats: { ...seqStats },
+          ops: Object.fromEntries(Object.entries(opStats).map(([k, v]) => [k, { ...v }])),
+        });
+      }
     }
 
     if (collectOpts) return collectOpts.moves;
@@ -10245,6 +10307,7 @@ function optimizeGlobalForMapImpl(mapId, port, constraints = {}) {
 
   const eliteOut = new Array(elites.length).fill(null);
   const commitElite = (eIdx, r) => {
+    completedPasses.delete(eIdx);
     eliteOut[eIdx] = r;
     for (const k of Object.keys(r.opStats)) for (const f of ['tried', 'screenPassed', 'accepted']) outerOpStats[k][f] += r.opStats[k][f];
     if (r.seqStats) for (const k of Object.keys(stage3Seq)) stage3Seq[k] += r.seqStats[k];
@@ -13157,10 +13220,14 @@ function proposeCategoryPid(pool, usedSet, ship, cat, curEq, slotK) {
 function findBestUnused(pool, usedSet, ship, pred, scoreFn, slotK, fitIds) {
   let bestPid = -1, bestSc = -1e9;
   const fitMemo = Array.isArray(fitIds) && hasSlotRestrictions(ship) ? new Map() : null;
-  for (let pid = 0; pid < pool.length; pid++) {
+  const legal = EA.legalPoolIds(pool, ship);
+  const checkSlot = typeof slotK === 'number' && hasSlotRestrictions(ship);
+  for (let i = 0; i < (legal || pool).length; i++) {
+    const pid = legal ? legal[i] : i;
     if (usedSet.has(pid)) continue;
     const e = pool[pid];
-    if (!canEquipInSlot(ship, e, slotK) || !pred(e)) continue;
+    if (legal ? checkSlot && !slotAllows(ship, e, slotK) : !canEquipInSlot(ship, e, slotK)) continue;
+    if (!pred(e)) continue;
     if (fitMemo) {
       let v = fitMemo.get(e.type2);
       if (v === undefined) { v = EA.slotsFitAdd(ship, fitIds, e, (p) => pool[p]); fitMemo.set(e.type2, v); }

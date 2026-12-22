@@ -20,7 +20,7 @@ const { makeRouteCtx, resolveRouteChoices, ROUTE_COUNTS_MEMO } = require('../dat
 // Block 9 B: the probing walks below call mapDef.route with one fleet many times; tagging the (never mutated) fleet array with
 // ROUTE_COUNTS_MEMO lets routeKit count its ship types once (the census mechanism, Wave 66) -- same values, no recount per step.
 const memoFleet = (fleet) => { fleet[ROUTE_COUNTS_MEMO] = new Map(); return fleet; };
-const { canEquipMaster, canEquipExSlotMaster, canEquipInSlot, hasSlotRestrictions, shipIdentityKey, matchesShipQuery } = require('../data/portLoader');
+const { canEquipMaster, canEquipExSlotMaster, canEquipInSlot, hasSlotRestrictions, slotAllows, shipIdentityKey, matchesShipQuery } = require('../data/portLoader');
 const { calcEquipFitScoreBonus, CL_OVERWEIGHT_203_IDS } = require('../data/equipBonuses');
 const FC = require('./fleetConstraints');
 // Wave 27 (Phase B): resource weights / bucket threshold / --compare-sparkle
@@ -815,6 +815,18 @@ function fillFifthAfterRepairEquipped(res, warehouse, mapDef, hqLevel, profile) 
 // three torpedoes (its torpedo cut-in) unless profile.ddNoTCI; the high-luck DA / TCI choices of the search look at these hulls
 const isHighLuckDD = (s) => !!s && (s.stype === STYPE.DD || s.stype === STYPE.DE) && (s.luck || 0) >= 40 && (s.slotCount || 0) >= 2;
 
+// Candidate builds share a warehouse but have separate reservations. Cache
+// only legal indices, in inventory order, never the selected/used objects.
+const warehouseLegality = new WeakMap();
+function inventoryIndex(warehouse) {
+  let index = warehouseLegality.get(warehouse);
+  if (index && index.ids.length === warehouse.length &&
+      warehouse.every((e, i) => index.ids[i] === e.id && index.types[i] === e.type2)) return index.byHull;
+  index = { ids: warehouse.map(e => e.id), types: warehouse.map(e => e.type2), byHull: new Map() };
+  warehouseLegality.set(warehouse, index);
+  return index.byHull;
+}
+
 function autoEquipFleet(baseShips, mapDef, warehouse, hqLevel, profile = {}) {
   // Wave 28: profile.requireEquip (parsed --require-equip rules) -> equip as usual, then repair the required gear at the very
   // end (after the LoS fallback, which may return the legacy flow's result)
@@ -843,6 +855,7 @@ function autoEquipFleet(baseShips, mapDef, warehouse, hqLevel, profile = {}) {
   if (profile.reservedUids) for (const u of profile.reservedUids) if (pool[u]) pool[u]._used = true;
   // Wave 34: every item a takeBest hands out remembers its role (ship, pred, scoreFn) for the same-kind reassignment pass
   const roleOf = new Map();
+  const legalByHull = inventoryIndex(warehouse);
   // Wave 51: slotIdx = the main slot the caller writes (the per-slot table decides); without it, a ship with per-slot restrictions
   // only takes an item its held items + it can still be arranged with (EA.slotsFitAdd while a slot is empty, else EA.slotsFitWith:
   // one held item replaced) -- legalizeShip arranges the slots after the role greedy and at the end
@@ -857,8 +870,17 @@ function autoEquipFleet(baseShips, mapDef, warehouse, hqLevel, profile = {}) {
       if (v === undefined) { v = hasEmpty ? EA.slotsFitAdd(ship, held, e) : EA.slotsFitWith(ship, held, e); fitMemo.set(e.type2, v); }
       return v;
     };
-    for (const e of pool) {
-      if (e._used || !canEquip(ship, e, slotIdx) || !pred(e) || !fits(e)) continue;
+    const hull = ship.masterId || 0;
+    let legal = legalByHull.get(hull);
+    if (!legal || legal.stype !== ship.stype) {
+      legal = { stype: ship.stype, indices: [] };
+      for (let i = 0; i < pool.length; i++) if (canEquipMaster(ship, pool[i])) legal.indices.push(i);
+      legalByHull.set(hull, legal);
+    }
+    const checkSlot = typeof slotIdx === 'number' && hasSlotRestrictions(ship);
+    for (const i of legal.indices) {
+      const e = pool[i];
+      if (e._used || (checkSlot && !slotAllows(ship, e, slotIdx)) || !pred(e) || !fits(e)) continue;
       const sc = scoreFn(e);
       if (Number.isFinite(sc) && sc > bestScore) { bestScore = sc; best = e; }
     }
@@ -4157,7 +4179,18 @@ function touchPlanInfo(ships, defaultFormation, nodeFormations, bossNode) {
   return describeTouchPlan(ships, { defaultFormation, nodeFormations, bossNode });
 }
 
+// A worker returns inventory indices only. Preserve duplicate instances and
+// the distinction between a retained and a newly selected expansion item.
+function autoEquipIds(ships, map, inventory, hqLevel, profile) {
+  return autoEquipFleet(ships, map, inventory, hqLevel, { ...profile }).map(s => ({
+    equips: s.equips.map(e => e?._uid),
+    ex: s.exEquip?._uid,
+    exEquipAdded: !!s.exEquipAdded,
+  }));
+}
+
 module.exports = {
+  autoEquipIds,
   touchProfilesFor,
   touchHotspotNodes, touchHotspotProfilesFor, touchNodeFormsOf, touchPicks, // §92-1 / §92-3 (A1)
   touchGearGain, touchGearValue, touchRefitSlots, touchGearProfiles, // §92 A2

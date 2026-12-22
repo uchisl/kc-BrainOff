@@ -509,8 +509,33 @@ function calcFitGunBonus(ship, isNight = false) {
 }
 
 // Fast marginal score delta of equipping `eq` on `ship` (used by optimizer auto-equip scoring!)
+// autoEquipFleet makes a new copy of every item on each call. Reuse the
+// marginal score across copies, verifying every input before accepting a hit.
+const fitScores = new Map();
 function calcEquipFitScoreBonus(shipDef, eq) {
   if (!shipDef || !eq) return 0;
+  if (!shipDef.masterId || shipDef.isEnemy || typeof eq !== 'object') return scoreOne(shipDef, eq);
+  let scores = fitScores.get(shipDef.masterId);
+  if (!scores) {
+    if (fitScores.size >= 512) fitScores.clear();
+    fitScores.set(shipDef.masterId, scores = new Map());
+  }
+  const key = eq.id * 16 + (eq.lv || 0);
+  const hit = scores.get(key);
+  const married = shipDef.lv >= 100;
+  const hp = shipDef.baseMaxHp || shipDef.maxHp;
+  if (hit && hit.id === eq.id && hit.type === eq.type2 && hit.lv === eq.lv &&
+      hit.los === eq.los && hit.aa === eq.aa && hit.acc === eq.acc &&
+      hit.married === married && hit.hp === hp && hit.root === shipDef.rootId &&
+      hit.stype === shipDef.stype && hit.ctype === shipDef.ctype) return hit.value;
+  const value = scoreOne(shipDef, eq);
+  if (scores.size >= 1024) scores.clear();
+  scores.set(key, { id: eq.id, type: eq.type2, lv: eq.lv, los: eq.los, aa: eq.aa, acc: eq.acc,
+    married, hp, root: shipDef.rootId, stype: shipDef.stype, ctype: shipDef.ctype, value });
+  return value;
+}
+
+function scoreOne(shipDef, eq) {
   const vb = calcVisibleEquipBonus(shipDef, [eq]);
   const fit = calcFitGunBonus({ ...shipDef, equips: [eq] }, false);
   // Firepower/Torp + Fit FP + Accuracy/Fit Acc + Evasion + AA/LoS marginal value

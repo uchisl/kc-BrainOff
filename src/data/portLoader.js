@@ -288,7 +288,8 @@ function resolveShipMasterId(sh, master) {
 // (noro6 kc-web shipValidation.ts hard-codes the same five restrictions.) The remapped type is used ONLY for legality
 // (canEquipMaster / slotAllows / canEquipExSlotMaster); eq.type2 (the raw api_type[2]) stays what every formula reads.
 const SPECIAL_EQUIP_TYPE = Object.freeze({ 128: 38, 142: 93, 151: 94, 281: 38, 460: 93, 465: 38, 467: 95, 561: 91 });
-const legalEquipType = (eq) => (eq ? SPECIAL_EQUIP_TYPE[eq.id] || eq.type2 : 0);
+const specialTypes = Object.assign(Object.create(null), SPECIAL_EQUIP_TYPE);
+const legalEquipType = (eq) => (eq ? specialTypes[eq.id] || eq.type2 : 0);
 const hasOwnKey = (o, k) => !!o && Object.prototype.hasOwnProperty.call(o, String(k));
 // The ship's equippable type table { type: null | [allowed item ids] }: its api_mst_equip_ship entry when present (it replaces the
 // stype table), else the api_mst_stype table (every type with value 1, no item lists). null = unknown stype.
@@ -310,13 +311,19 @@ function shipEquipTypeTable(ship, master = loadShipMaster()) {
   return t;
 }
 
-// Official KanColle equipment compatibility check directly from api_start2.json
+// The optimizer scans the entire inventory repeatedly for one hull. Resolve
+// its table once; the master data is immutable for the lifetime of the module.
+let lastHull, lastType, lastTable;
 function canEquipMaster(ship, eq) {
   if (!ship || !eq || !eq.type2) return false;
-  const table = shipEquipTypeTable(ship);
-  const tKey = String(legalEquipType(eq));
-  if (!hasOwnKey(table, tKey)) return false;
-  const allowedIds = table[tKey];
+  if (ship.masterId !== lastHull || ship.stype !== lastType || lastTable === undefined) {
+    lastTable = shipEquipTypeTable(ship);
+    lastHull = ship.masterId;
+    lastType = ship.stype;
+  }
+  const tKey = legalEquipType(eq);
+  if (!lastTable || !Object.hasOwn(lastTable, tKey)) return false;
+  const allowedIds = lastTable[tKey];
   return Array.isArray(allowedIds) ? allowedIds.includes(eq.id) : true;
 }
 
